@@ -1171,6 +1171,8 @@ function startPreview(data) {
     render();
     const targetId = typeof target === 'function' ? target(id) : target;
     const result = document.getElementById(targetId);
+    const hiddenEntries = result?.parentElement?.closest('.rejected-suggestions');
+    if (hiddenEntries) hiddenEntries.open = true;
     after?.(result);
     if (message) {
       const snackbar = node('p', 'snackbar', node('span', '', '✓'), ' ',
@@ -1284,7 +1286,7 @@ function startPreview(data) {
       !struck && node('div', 'gift-actions', button('Skreśl pomysł', event => openForm('Skreśl pomysł',
         [field('comment', 'Krótki komentarz', { max: 500, multiline: true, required: true })], 'Skreśl pomysł',
         'strike', { item: item.id }, 'Skreślono pomysł.', 'item-' + item.id,
-        item.title + ' zostanie na liście jako skreślony. Osoba, która daje Ci prezent, zobaczy komentarz.',
+        item.title + ' trafi pod „Pokaż odrzucone” na Twojej liście. Osoba, która daje Ci prezent, nadal zobaczy go skreślony z komentarzem.',
         null, null, event.currentTarget))),
     ] : !owner && discussionOpen ? [node('div', 'gift-actions', button('Dopytaj anonimowo', () => discuss('question', item)))] : [];
     const closedComments = struck && node('div', 'gift-actions', node('p', 'discussion-closed', 'Pomysł nieaktualny, komentarze zamknięte'));
@@ -1312,12 +1314,14 @@ function startPreview(data) {
     return owner ? card : mark(card, item.id);
   }
   const cards = (person, owner, empty) => {
-    const items = owner ? person.items : giverItems(state, person);
+    const items = owner ? person.items.filter(item => !item.strikeComment) : giverItems(state, person);
     return node('div', 'stack mt-sm', ...(items.length ? items.map(item => gift(item, owner, person)) : [node('div', 'empty', empty)]));
   };
   function suggestions(person, owner) {
-    const entries = owner ? pending(person) : person.suggestions.map(s => giverDecided(state, s) ? s : { ...s, status: 'pending', comment: '' });
-    const rejectedEntries = owner ? rejected(person) : [];
+    const open = person.state === 'open';
+    const entries = owner ? (open ? pending(person) : []) : person.suggestions.map(s => giverDecided(state, s) ? s : { ...s, status: 'pending', comment: '' });
+    const rejectedEntries = owner && open ? rejected(person) : [];
+    const struckItems = owner ? person.items.filter(item => item.strikeComment) : [];
     const section = node('section', 'section-gap', node('h2', '', owner ? 'Propozycje od osoby, która daje Ci prezent' : 'Twoje propozycje'));
     section.id = owner ? 'received-suggestions' : 'suggestions';
     if (owner) {
@@ -1358,17 +1362,20 @@ function startPreview(data) {
       }
       return mark(card, entry.id);
     })));
-    if (owner && rejectedEntries.length) {
+    if (owner && (rejectedEntries.length || struckItems.length)) {
       const toggle = node('summary', 'rejected-toggle',
-        node('span', 'rejected-show', `Pokaż odrzucone (${rejectedEntries.length})`),
+        node('span', 'rejected-show', `Pokaż odrzucone (${struckItems.length + rejectedEntries.length})`),
         node('span', 'rejected-hide', 'Ukryj odrzucone'));
-      const list = node('div', 'stack mt-sm', ...rejectedEntries.map(entry => {
+      const list = node('div', 'stack mt-sm', ...struckItems.map(item => gift(item, true, person)), ...rejectedEntries.map(entry => {
         const card = node('article', 'suggestion-box rejected-suggestion', presentIdea(entry), ref(entry.link));
         card.append(node('strong', 'suggestion-status rejected', 'Odrzucona'));
         if (entry.comment) card.append(node('div', 'response-comment', node('p', 'multiline', entry.comment), date(entry.commentCreatedAt)));
         return card;
       }));
-      section.append(node('details', 'rejected-suggestions mt-sm', toggle, list));
+      const hidden = node('details', 'rejected-suggestions mt-sm', toggle, list);
+      hidden.open = Boolean(list.querySelector('.gift-card .new-activity'));
+      if (owner && !entries.length && !rejectedEntries.length) return node('div', 'section-gap', hidden);
+      section.append(hidden);
     }
     return section;
   }
@@ -1409,11 +1416,12 @@ function startPreview(data) {
     optionPanel.id = 'suggestion-settings';
     const addIdea = open && node('div', 'mt', button('Dodaj pomysł', event => ideaForm('add', {}, event.currentTarget)));
     if (addIdea && !pending(person).length) addIdea.id = 'suggestion-result';
+    const active = person.items.filter(item => !item.strikeComment).length;
     return [title, intro, stateNote,
-      open && person.items.length < 2 && node('p', 'mt-sm', 'Dodaj 2 lub 3 pomysły, wtedy trudniej zgadnąć, co dostaniesz.'),
-      cards(person, true, 'Twoja lista jest pusta. Jeśli chcesz, dodaj pierwszy pomysł.'), !person.items.length && addIdea,
-      open && (pending(person).length || rejected(person).length) && suggestions(person, true),
-      person.items.length > 0 && addIdea, open && optionPanel];
+      open && active < 2 && node('p', 'mt-sm', 'Dodaj 2 lub 3 pomysły, wtedy trudniej zgadnąć, co dostaniesz.'),
+      cards(person, true, 'Twoja lista jest pusta. Jeśli chcesz, dodaj pierwszy pomysł.'), !active && addIdea,
+      ((open && (pending(person).length || rejected(person).length)) || active < person.items.length) && suggestions(person, true),
+      active > 0 && addIdea, open && optionPanel];
   }
   function draw() {
     const person = recipient();
