@@ -261,6 +261,7 @@ export function keepEditingFieldVisible() {
   let keyboardWasOpen = false;
   let lastRevealWidth;
   let lastRevealHeight;
+  let lastRevealScrollY;
   let manualScroll = false;
   let touching = false;
   let settleTimer;
@@ -355,6 +356,7 @@ export function keepEditingFieldVisible() {
       window.scrollBy({ top: delta, behavior: 'instant' });
       if (layoutKeyboardOpen) editingScrollY = window.scrollY;
     }
+    lastRevealScrollY = window.scrollY;
   };
 
   const schedule = () => {
@@ -404,8 +406,11 @@ export function keepEditingFieldVisible() {
     if (keyboardWasOpen && event.deltaY && !event.ctrlKey) manualScroll = true;
   }, passive);
   window.addEventListener('scroll', () => {
-    if (layoutKeyboardOpen && window.innerWidth === layoutWidth && window.innerHeight === layoutHeight) {
-      editingScrollY = window.scrollY;
+    if (window.innerWidth === layoutWidth && window.innerHeight === layoutHeight) {
+      if (layoutKeyboardOpen) editingScrollY = window.scrollY;
+      if (keyboardWasOpen && !reveal && lastRevealScrollY !== undefined && window.scrollY !== lastRevealScrollY) {
+        manualScroll = true;
+      }
     }
     if (settleTimer !== undefined) settleViewport();
   }, passive);
@@ -607,7 +612,28 @@ export function trackFocusModality() {
     // The browser may block storage.
   }
   document.addEventListener('pointerdown', () => setPointer(true), true);
-  document.addEventListener('keydown', () => setPointer(false), true);
+  document.addEventListener('keydown', event => {
+    setPointer(false);
+    if (event.key !== 'Tab') return;
+    const previous = document.activeElement;
+    requestAnimationFrame(() => {
+      const focused = document.activeElement;
+      if (focused === previous || !focused?.closest('main') || focused.closest('.ack-bar')) return;
+      const bounds = focused.getBoundingClientRect();
+      const header = document.querySelector('.topbar')?.getBoundingClientRect();
+      const footer = document.querySelector('.nav, .ack-bar')?.getBoundingClientRect();
+      const snackbar = document.querySelector('.snackbar');
+      const snackbarTop = snackbar && getComputedStyle(snackbar).visibility === 'visible'
+        ? snackbar.getBoundingClientRect().top : innerHeight;
+      const gap = 4;
+      const top = Math.max(0, header?.bottom ?? 0) + gap;
+      const bottom = Math.min(innerHeight, footer?.height ? footer.top : innerHeight, snackbarTop) - gap;
+      if (bottom <= top) return;
+      const delta = bounds.top < top || bounds.height > bottom - top
+        ? Math.floor(bounds.top - top) : Math.max(0, Math.ceil(bounds.bottom - bottom));
+      if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
+    });
+  }, true);
   window.addEventListener('pagehide', () => {
     try {
       if (root.hasAttribute('data-pointer-focus')) sessionStorage.setItem(storageKey, '1');
@@ -749,6 +775,8 @@ export function watchTextareaLimits(root) {
   root.addEventListener('focusin', event => update(event.target));
 }
 
+export const hasVisibleFoodText = text => /[^\p{White_Space}\p{Cc}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text);
+
 
 const storagePrefix = 'upominki-preview:';
 const warsawDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw', dateStyle: 'short' });
@@ -771,6 +799,11 @@ const value = (field, limit) => String(field ?? '').trim().slice(0, limit);
 const text = (field, limit) => {
   const result = value(field, limit);
   check(result, 'Uzupełnij wymagane pole.');
+  return result;
+};
+const foodText = field => {
+  const result = text(field, 1200);
+  check(hasVisibleFoodText(result), 'Wpisz widoczny tekst.', 'text');
   return result;
 };
 const link = field => {
@@ -928,11 +961,11 @@ export function updatePreview(state, actor, action, fields, { id, now }) {
         food.items.push({ id, title, claimedBy: null, organizerProvided: false });
         food.feed.push({ ...entry, kind: 'added', itemTitle: title });
       } else if (action === 'food-comment') {
-        food.feed.push({ ...entry, kind: 'comment', text: text(fields.text, 1200) });
+        food.feed.push({ ...entry, kind: 'comment', text: foodText(fields.text) });
       } else if (action === 'food-reply') {
         const parent = food.feed.find(entry => entry.id === fields.entry);
         check(parent && !parent.replyOnly);
-        parent.replies.push({ ...entry, text: text(fields.text, 1200) });
+        parent.replies.push({ ...entry, text: foodText(fields.text) });
       } else {
         const item = food.items.find(item => item.id === fields.item);
         const claim = action === 'food-claim';
@@ -1062,7 +1095,9 @@ function startPreview(data) {
       if (!confirm('Usunąć wszystkie próbne zmiany z tej przeglądarki?')) return;
       try {
         for (const scope of data.resetScopes) storage(scope).reset();
-        reset.replaceWith(status('Usunięto próbne zmiany.'));
+        const result = status('Usunięto próbne zmiany.');
+        reset.replaceWith(result);
+        result.focus();
       } catch {
         banner.append(' Nie można wyczyścić danych w tej przeglądarce.');
       }
@@ -1107,6 +1142,7 @@ function startPreview(data) {
       }
       result.dataset.previewTimingResult = '';
       save.after(result);
+      result.focus();
     });
     return;
   }
@@ -1213,7 +1249,6 @@ function startPreview(data) {
       }
     });
   }
-  measureBars();
   const announcement = node('p', 'sr-only');
   if (screen) {
     announcement.setAttribute('role', 'status');
@@ -1258,11 +1293,22 @@ function startPreview(data) {
       result.scrollIntoView({ block: 'nearest' });
     }
   };
-  function openForm(title, fields, label, action, fixed, message, target, intro, extra, after, returnFocus) {
+  function openForm(title, fields, label, action, fixed, message, target, intro, opener, extra, after) {
     const back = button('Wróć', () => {
-      if (closeForm()) render();
+      const restored = closeForm();
+      if (restored) render();
       else stopRecipientVisibility = watchRecipientVisibility(screen);
-      (returnFocus ?? screen.querySelector('button'))?.focus();
+      const focusTarget = restored
+        ? document.getElementById(target)?.querySelector('.gift-actions button, .btn')
+        : opener;
+      (focusTarget ?? screen.querySelector('#preview-task'))?.focus();
+      if (focusTarget && document.activeElement !== focusTarget) {
+        const card = focusTarget.closest('.gift-card');
+        if (card) {
+          card.tabIndex = -1;
+          card.focus();
+        }
+      }
     }, 'quiet');
     const heading = node('h1', '', title);
     heading.tabIndex = -1;
@@ -1281,7 +1327,7 @@ function startPreview(data) {
     heading.focus();
     heading.scrollIntoView({ block: 'start' });
   }
-  function ideaForm(action, item = {}, returnFocus) {
+  function ideaForm(action, item, opener) {
     const suggestion = action === 'suggest', edit = action === 'edit';
     const title = suggestion ? 'Zaproponuj pomysł' : edit ? 'Edytuj pomysł' : 'Dodaj pomysł';
     const fields = [
@@ -1295,10 +1341,9 @@ function startPreview(data) {
       suggestion ? 'suggestions' : id => 'item-' + (edit ? item.id : id),
       suggestion ? 'Zapytamy anonimowo, czy tej osobie podoba się Twój pomysł.' :
         node('div', '', node('p', 'lead', 'Osoba, która daje Ci prezent, zobaczy ten pomysł.'),
-          !edit && node('p', 'mt-sm', ideaEditHint(timing()))), null,
-      null, returnFocus);
+          !edit && node('p', 'mt-sm', ideaEditHint(timing()))), opener);
   }
-  function discuss(action, item, thread) {
+  function discuss(action, item, thread, opener) {
     const question = action === 'question';
     const append = !question && thread.answers.length > 0;
     const input = field('text', question ? 'Treść pytania' : 'Odpowiedź', {
@@ -1318,7 +1363,7 @@ function startPreview(data) {
     openForm(question ? 'O co chcesz dopytać?' : append ? 'Dopisz odpowiedź' : 'Twoja odpowiedź', [input, ...replyFields],
       question ? 'Wyślij anonimowo' : append ? 'Dopisz odpowiedź' : 'Wyślij odpowiedź', action,
       { item: item.id, thread: thread?.id }, question ? 'Wysłano pytanie.' : 'Zapisano odpowiedź.',
-      'item-' + item.id, context, presets);
+      'item-' + item.id, context, opener, presets);
   }
   function gift(item, owner, person) {
     const writable = person.state === 'open';
@@ -1355,8 +1400,8 @@ function startPreview(data) {
       return control;
     };
     const controls = ownActions ? [
-      editable && editState(node('div', 'gift-actions', button('Edytuj', () => ideaForm('edit', item)),
-        button('Usuń', () => openForm('Usunąć ten pomysł?', [], 'Tak, usuń', 'delete', { item: item.id }, 'Usunięto pomysł z listy.', 'list-result', item.title), 'danger-outline'),
+      editable && editState(node('div', 'gift-actions', button('Edytuj', event => ideaForm('edit', item, event.currentTarget)),
+        button('Usuń', event => openForm('Usunąć ten pomysł?', [], 'Tak, usuń', 'delete', { item: item.id }, 'Usunięto pomysł z listy.', 'list-result', item.title, event.currentTarget), 'danger-outline'),
         editHint(ideaEditCountdown(remaining, timing().edit.unit), timing().edit.unit)), true),
       editState(node('div', 'gift-actions', lockedButton('Edytuj', ''), lockedButton('Usuń', 'danger-outline'),
         editHint(ideaEditExpired(timing()))), false),
@@ -1364,8 +1409,8 @@ function startPreview(data) {
         [field('comment', 'Krótki komentarz', { max: 500, multiline: true, required: true })], 'Skreśl pomysł',
         'strike', { item: item.id }, 'Skreślono pomysł.', 'item-' + item.id,
         item.title + ' trafi pod „Pokaż odrzucone” na Twojej liście. Osoba, która daje Ci prezent, nadal zobaczy go skreślony z komentarzem.',
-        null, null, event.currentTarget))),
-    ] : !owner && discussionOpen ? [node('div', 'gift-actions', button('Dopytaj anonimowo', () => discuss('question', item)))] : [];
+        event.currentTarget))),
+    ] : !owner && discussionOpen ? [node('div', 'gift-actions', button('Dopytaj anonimowo', event => discuss('question', item, null, event.currentTarget)))] : [];
     const closedComments = struck && node('div', 'gift-actions', node('p', 'discussion-closed', 'Pomysł nieaktualny, komentarze zamknięte'));
     const discussion = (owner ? ownerThreads(state, item) : item.threads).map(thread => {
       const closed = struck ? ' closed-comment' : '';
@@ -1381,7 +1426,7 @@ function startPreview(data) {
         }),
         answers.length ? null : node('p', 'question-status', 'Brak odpowiedzi'),
         owner && discussionOpen ? node('div', 'mt-sm', button(thread.answers.length ? 'Dopisz odpowiedź' : 'Odpowiedz',
-          () => discuss('reply', item, thread))) : null);
+          event => discuss('reply', item, thread, event.currentTarget))) : null);
       return owner ? mark(question, thread.id, question.firstElementChild) : question;
     });
     const strikeNote = struck && node('div', 'item-note', node('strong', '', 'Pomysł skreślony'), node('p', 'multiline', item.strikeComment));
@@ -1411,7 +1456,7 @@ function startPreview(data) {
     }
     else if (maySuggest(person)) section.append(
       node('p', 'small mt-sm', 'Możesz anonimowo zapytać, czy Twój pomysł się podoba.'),
-      node('div', 'mt-sm', button('Zaproponuj pomysł', () => ideaForm('suggest'))),
+      node('div', 'mt-sm', button('Zaproponuj pomysł', event => ideaForm('suggest', {}, event.currentTarget))),
     );
     else if (person.state === 'open') section.append(node('div', 'notice mt-sm',
       node('h3', '', 'Ta osoba nie przyjmuje teraz propozycji.'), node('p', '', 'Oczekujące propozycje usunięto.')));
@@ -1430,11 +1475,12 @@ function startPreview(data) {
         card.append(node('div', 'action-row', ...['accepted', 'rejected'].map(decision => {
           const accept = decision === 'accepted';
           const label = accept ? 'Podoba mi się' : 'Nie, dziękuję';
-          return button(label, () => openForm(accept ? 'Podoba Ci się ten pomysł?' : 'Odrzucić propozycję?',
+          return button(label, event => openForm(accept ? 'Podoba Ci się ten pomysł?' : 'Odrzucić propozycję?',
             [field('comment', 'Krótki komentarz (opcjonalnie)', { multiline: true, max: 500 })], label, 'decide',
             { suggestion: entry.id, decision }, accept ? 'Dodano propozycję do listy.' : 'Odrzucono propozycję.',
             id => accept ? 'item-' + id : 'suggestion-result',
-            entry.title, accept ? node('p', 'notice', 'Pomysł trafi na Twoją listę. To nie znaczy, że dostaniesz właśnie ten prezent.') : null));
+            entry.title, event.currentTarget,
+            accept ? node('p', 'notice', 'Pomysł trafi na Twoją listę. To nie znaczy, że dostaniesz właśnie ten prezent.') : null));
         })));
       }
       return mark(card, entry.id);
@@ -1480,8 +1526,8 @@ function startPreview(data) {
         const removalNotice = 'Usunięto te, które czekały na odpowiedź.';
         openForm('Przestać przyjmować propozycje?', [], 'Tak, nie przyjmuję propozycji', 'mode', fields,
           'Nie przyjmujesz propozycji. ' + removalNotice, 'suggestion-settings-result',
-          `Propozycje czekające na odpowiedź: ${count}. Zostaną usunięte bez odpowiedzi.`, null,
-          result => result.after(node('p', 'notice', removalNotice)), preferences.querySelector('button'));
+          `Propozycje czekające na odpowiedź: ${count}. Zostaną usunięte bez odpowiedzi.`, preferences.querySelector('button'), null,
+          result => result.after(node('p', 'notice', removalNotice)));
       } else apply('mode', fields, fields.mode === 'none' ? 'Nie przyjmujesz propozycji.' : 'Zapisano ustawienie propozycji.', 'suggestion-settings-result');
     }, settings);
     preferences.classList.add('preference');
@@ -1504,6 +1550,8 @@ function startPreview(data) {
     const person = recipient();
     const title = recipientHeading.cloneNode(true);
     title.querySelector('.recipient-name').textContent = person.name;
+    title.id = 'preview-task';
+    title.tabIndex = -1;
     const section = node('section', 'section-gap', node('h2', 'list-heading', 'Lista pomysłów'),
       cards(person, false, 'Na liście nie ma jeszcze widocznych pomysłów. Możesz dać prezent według własnego pomysłu.'));
     const choice = node('section', 'choice-panel section-gap');
@@ -1715,8 +1763,8 @@ function startPreview(data) {
   });
   render();
   if (questionItem) discuss('question', questionItem);
-  else if (restoreSuggestion) ideaForm('suggest');
-  if (location.hash.startsWith('#received-suggestion-')) {
+  else if (restoreSuggestion) ideaForm('suggest', {});
+  else if (location.hash === '#preview-task' || location.hash.startsWith('#received-suggestion-')) {
     const target = document.getElementById(location.hash.slice(1));
     target?.focus({ preventScroll: true });
     target?.scrollIntoView({ block: 'start' });
@@ -1726,6 +1774,7 @@ function startPreview(data) {
 if (typeof document !== 'undefined' && (history.state?.previewDrawForm || !showInformationOnDrawReload())) {
   watchTextareaLimits(document);
   keepEditingFieldVisible();
+  measureBars();
   trackFocusModality();
   previewHomeScreen();
   const metadata = document.querySelector('meta[name="preview-data"]');
