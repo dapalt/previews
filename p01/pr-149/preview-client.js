@@ -645,20 +645,27 @@ export function trackFocusModality() {
 }
 
 export function measureBars() {
+  const root = document.documentElement;
+  const header = document.querySelector('.topbar');
   const nav = document.querySelector('.nav');
-  nav?.classList.add('measured');
-  const bars = [['--topbar-height', document.querySelector('.topbar')],
-    ['--bottom-bar-height', nav || document.querySelector('.ack-bar')]].filter(([, bar]) => bar);
+  const footer = nav || document.querySelector('.ack-bar');
   const update = () => {
-    for (const [property, bar] of bars) document.documentElement.style.setProperty(property, bar.offsetHeight + 'px');
+    const headerHeight = header?.offsetHeight ?? 0;
+    const footerHeight = footer?.offsetHeight ?? 0;
+    const taskSpace = 6 * parseFloat(getComputedStyle(root).fontSize);
+    const sticky = !nav || !footerHeight || window.innerHeight - headerHeight - footerHeight >= taskSpace;
+    nav?.classList.toggle('measured', sticky);
+    if (header) root.style.setProperty('--topbar-height', headerHeight + 'px');
+    if (footer) root.style.setProperty('--bottom-bar-height', (sticky ? footerHeight : 0) + 'px');
   };
   update();
   window.addEventListener('load', update, { once: true });
+  window.addEventListener('resize', update);
   if (typeof ResizeObserver === 'function') {
     const observer = new ResizeObserver(update);
-    for (const [, bar] of bars) observer.observe(bar, { box: 'border-box' });
-  } else {
-    window.addEventListener('resize', update);
+    for (const bar of [header, footer]) {
+      if (bar) observer.observe(bar, { box: 'border-box' });
+    }
   }
 }
 
