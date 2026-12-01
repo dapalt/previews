@@ -784,6 +784,33 @@ export function watchTextareaLimits(root) {
 
 export const hasVisibleFoodText = text => /[^\p{White_Space}\p{Cc}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text);
 
+const longDiscussion = 4;
+
+export const isLongHistory = entries => entries.length >= longDiscussion;
+export const isLongDiscussion = entries =>
+  entries.reduce((count, { answers }) => count + 1 + answers.length, 0) >= longDiscussion;
+
+export function foldOlder(entries, eligible, render, disclosure) {
+  const result = [];
+  let run = [];
+  const flush = () => {
+    if (isLongHistory(run)) {
+      const latest = run.pop();
+      result.push(disclosure(run), latest);
+    } else result.push(...run);
+    run = [];
+  };
+  for (const entry of entries) {
+    if (eligible(entry)) run.push(render(entry));
+    else {
+      flush();
+      result.push(render(entry));
+    }
+  }
+  flush();
+  return result;
+}
+
 
 const storagePrefix = 'upominki-preview:';
 const warsawDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw', dateStyle: 'short' });
@@ -1025,9 +1052,10 @@ const status = message => {
 };
 const date = day => day ? node('time', 'entry-date tiny', day.slice(0, 10)) : null;
 const ref = url => url ? node('p', 'small muted', url) : null;
+const priceLabel = 'Cena (zł):';
 const presentIdea = item => {
   const content = [node('span', 'gift-title', item.title), item.description && node('span', 'gift-desc multiline', item.description),
-    item.price && node('span', 'gift-price', item.price)];
+    item.price && node('span', 'gift-price', priceLabel + ' ' + item.price)];
   return node('div', 'gift-main', ...(item.strikeComment ? [node('del', '', ...content)] : content), date(ideaCreationDay(item.createdAt)));
 };
 let textareaLimitSequence = 0;
@@ -1340,7 +1368,7 @@ function startPreview(data) {
     const fields = [
       field('title', 'Nazwa pomysłu', { max: 140, initial: item.title, required: true }),
       field('description', 'Opis (opcjonalnie)', { max: 1500, multiline: true, initial: item.description }),
-      field('price', 'Szacowana cena (opcjonalnie)', { max: 100, initial: item.price }),
+      field('price', priceLabel, { max: 100, initial: item.price }),
       field('link', 'Link (opcjonalnie)', { max: 2048, initial: item.link, type: 'url' }),
     ];
     openForm(title, fields, suggestion ? 'Wyślij propozycję' : edit ? 'Zapisz zmiany' : 'Dodaj', action,
@@ -1350,6 +1378,14 @@ function startPreview(data) {
         node('div', '', node('p', 'lead', 'Osoba, która daje Ci prezent, zobaczy ten pomysł.'),
           !edit && node('p', 'mt-sm', ideaEditHint(timing()))), opener);
   }
+  const wishJumps = links => links.some(Boolean) && node('div', 'wish-jumps', ...links.filter(Boolean).map(([id, label, editOnly]) => {
+    const link = node('a', '', label);
+    link.href = '#' + id;
+    if (editOnly) link.setAttribute('data-idea-edit-open', '');
+    return link;
+  }));
+  const wishHistory = label => entries => node('details', 'wish-history',
+    node('summary', '', `${label} (${entries.length})`), ...entries);
   function discuss(action, item, thread, opener) {
     const question = action === 'question';
     const append = !question && thread.answers.length > 0;
@@ -1365,14 +1401,15 @@ function startPreview(data) {
     const context = node('div', '', node('p', 'lead multiline', 'Pomysł: ', node('strong', '', item.title)),
       question ? node('p', '', 'Ta osoba nie zobaczy, kto pyta.')
         : node('p', 'multiline', 'Pytanie: ', thread.question),
-      ...(append ? thread.answers.map(answer => node('div', 'answer', node('strong', '', 'Wcześniejsza odpowiedź:'),
-        node('p', 'multiline', answer.answer), ref(answer.link), date(answer.createdAt))) : []));
+      append && isLongHistory(thread.answers) && wishJumps([[input[1].id, 'Przejdź do nowej odpowiedzi']]),
+      ...(append ? foldOlder(thread.answers, () => true, answer => node('div', 'answer', node('strong', '', 'Wcześniejsza odpowiedź:'),
+        node('p', 'multiline', answer.answer), ref(answer.link), date(answer.createdAt)), wishHistory('Wcześniejsze odpowiedzi')) : []));
     openForm(question ? 'O co chcesz dopytać?' : append ? 'Dopisz odpowiedź' : 'Twoja odpowiedź', [input, ...replyFields],
       question ? 'Wyślij anonimowo' : append ? 'Dopisz odpowiedź' : 'Wyślij odpowiedź', action,
       { item: item.id, thread: thread?.id }, question ? 'Wysłano pytanie.' : 'Zapisano odpowiedź.',
       'item-' + item.id, context, opener, presets);
   }
-  function gift(item, owner, person) {
+  function gift(item, owner, person, next) {
     const writable = person.state === 'open';
     const struck = Boolean(item.strikeComment);
     const discussionOpen = writable && !struck;
@@ -1419,33 +1456,54 @@ function startPreview(data) {
         event.currentTarget))),
     ] : !owner && discussionOpen ? [node('div', 'gift-actions', button('Dopytaj anonimowo', event => discuss('question', item, null, event.currentTarget)))] : [];
     const closedComments = struck && node('div', 'gift-actions', node('p', 'discussion-closed', 'Pomysł nieaktualny, komentarze zamknięte'));
-    const discussion = (owner ? ownerThreads(state, item) : item.threads).map(thread => {
+    const entries = (owner ? ownerThreads(state, item) : item.threads).map(thread => ({
+      thread, unread: owner && openActivity.has(thread.id),
+      answers: thread.kind === 'note' ? [] : owner ? thread.answers : giverAnswers(state, thread),
+    }));
+    const long = isLongDiscussion(entries);
+    const actionTarget = long && (owner ? ownActions && (editable || !struck) : discussionOpen) && 'item-actions-' + item.id;
+    const actions = actionTarget && node('div', '', ...controls);
+    if (actions) {
+      actions.id = actionTarget;
+      actions.tabIndex = -1;
+    }
+    const discussion = foldOlder(entries, ({ thread, unread, answers }) =>
+      !struck && thread.kind === 'question' && answers.length && !unread && (owner || !answers.some(answer => openActivity.has(answer.id))),
+    ({ thread, unread, answers }) => {
       const closed = struck ? ' closed-comment' : '';
       if (thread.kind === 'note') return node('div', 'item-note' + closed, node('strong', '', 'Komentarz'),
         node('p', 'multiline', thread.answer), ref(thread.link), date(thread.createdAt));
-      const answers = owner ? thread.answers : giverAnswers(state, thread);
+      const reply = owner && discussionOpen && node('div', 'mt-sm', button(answers.length ? 'Dopisz odpowiedź' : 'Odpowiedz',
+        event => discuss('reply', item, thread, event.currentTarget)));
+      const jump = reply && isLongHistory(answers);
+      if (jump) {
+        reply.id = 'reply-' + thread.id;
+        reply.tabIndex = -1;
+      }
       const question = node('div', 'question' + closed, node('strong', '', owner ? 'Anonimowe pytanie:' : 'Twoje anonimowe pytanie:'),
         node('p', 'multiline', thread.question), date(thread.createdAt),
-        ...answers.map(answer => {
+        jump && wishJumps([[reply.id, 'Przejdź do dopisania odpowiedzi']]),
+        ...foldOlder(answers, answer => !struck && !unread && (owner || !openActivity.has(answer.id)), answer => {
           const reply = node('div', 'answer', node('strong', '', 'Odpowiedź:'),
             node('p', 'multiline', answer.answer), ref(answer.link), date(answer.createdAt));
           return owner ? reply : mark(reply, answer.id, reply.firstElementChild);
-        }),
+        }, wishHistory('Wcześniejsze odpowiedzi')),
         answers.length ? null : node('p', 'question-status', 'Brak odpowiedzi'),
-        owner && discussionOpen ? node('div', 'mt-sm', button(thread.answers.length ? 'Dopisz odpowiedź' : 'Odpowiedz',
-          event => discuss('reply', item, thread, event.currentTarget))) : null);
+        reply);
       return owner ? mark(question, thread.id, question.firstElementChild) : question;
-    });
+    }, wishHistory('Wcześniejsze pytania z odpowiedziami'));
     const strikeNote = struck && node('div', 'item-note', node('strong', '', 'Pomysł skreślony'), node('p', 'multiline', item.strikeComment));
-    const card = node('article', 'gift-card', presentIdea(item), node('div', 'gift-details', ref(item.link), strikeNote, ...discussion), ...controls, closedComments);
+    const card = node('article', 'gift-card', presentIdea(item), node('div', 'gift-details', ref(item.link),
+      long && wishJumps([next && ['item-' + next.id, 'Następny pomysł'],
+        actionTarget && [actionTarget, owner ? 'Przejdź do działań pomysłu' : 'Przejdź do zadania pytania', struck]]),
+      strikeNote, ...discussion), ...(actions ? [actions] : controls), closedComments);
     if (editable) card.dataset.ideaEditRemaining = remaining;
     card.id = 'item-' + item.id;
+    card.tabIndex = -1;
     return owner ? card : mark(card, item.id);
   }
-  const cards = (person, owner, empty) => {
-    const items = owner ? person.items.filter(item => !item.strikeComment) : giverItems(state, person);
-    return node('div', 'stack mt-sm', ...(items.length ? items.map(item => gift(item, owner, person)) : [node('div', 'empty', empty)]));
-  };
+  const cards = (person, owner, items, empty) => node('div', 'stack mt-sm',
+    ...(items.length ? items.map((item, index) => gift(item, owner, person, items[index + 1])) : [node('div', 'empty', empty)]));
   function suggestions(person, owner) {
     const open = person.state === 'open';
     const entries = owner ? (open ? pending(person) : []) : person.suggestions.map(s => giverDecided(state, s) ? s : { ...s, status: 'pending', comment: '' });
@@ -1496,7 +1554,7 @@ function startPreview(data) {
       const toggle = node('summary', 'rejected-toggle',
         node('span', 'rejected-show', `Pokaż odrzucone (${struckItems.length + rejectedEntries.length})`),
         node('span', 'rejected-hide', 'Ukryj odrzucone'));
-      const list = node('div', 'stack mt-sm', ...struckItems.map(item => gift(item, true, person)), ...rejectedEntries.map(entry => {
+      const list = node('div', 'stack mt-sm', ...struckItems.map((item, i) => gift(item, true, person, struckItems[i + 1])), ...rejectedEntries.map(entry => {
         const card = node('article', 'suggestion-box rejected-suggestion', presentIdea(entry), ref(entry.link));
         card.append(node('strong', 'suggestion-status rejected', 'Odrzucona'));
         if (entry.comment) card.append(node('div', 'response-comment', node('p', 'multiline', entry.comment), date(entry.commentCreatedAt)));
@@ -1545,13 +1603,18 @@ function startPreview(data) {
     const optionPanel = node('section', '', modeResult);
     optionPanel.id = 'suggestion-settings';
     const addIdea = open && node('div', 'mt', button('Dodaj pomysł', event => ideaForm('add', {}, event.currentTarget)));
-    if (addIdea && !pending(person).length) addIdea.id = 'suggestion-result';
-    const active = person.items.filter(item => !item.strikeComment).length;
+    const count = pending(person).length;
+    if (addIdea) {
+      addIdea.id = count ? 'add-idea' : 'suggestion-result';
+      addIdea.tabIndex = -1;
+    }
+    const active = person.items.filter(item => !item.strikeComment);
     return [title, intro, stateNote,
-      open && active < 2 && node('p', 'mt-sm', 'Dodaj 2 lub 3 pomysły, wtedy trudniej zgadnąć, co dostaniesz.'),
-      cards(person, true, 'Twoja lista jest pusta. Jeśli chcesz, dodaj pierwszy pomysł.'), !active && addIdea,
-      ((open && (pending(person).length || rejected(person).length)) || active < person.items.length) && suggestions(person, true),
-      active > 0 && addIdea, open && optionPanel];
+      open && active.length < 2 && node('p', 'mt-sm', 'Dodaj 2 lub 3 pomysły, wtedy trudniej zgadnąć, co dostaniesz.'),
+      open && active.length > 0 && wishJumps([count && ['received-suggestions', 'Przejdź do propozycji'], [addIdea.id, 'Przejdź do dodawania pomysłu']]),
+      cards(person, true, active, 'Twoja lista jest pusta. Jeśli chcesz, dodaj pierwszy pomysł.'), !active.length && addIdea,
+      ((open && (count || rejected(person).length)) || active.length < person.items.length) && suggestions(person, true),
+      active.length > 0 && addIdea, open && optionPanel];
   }
   function draw() {
     const person = recipient();
@@ -1559,8 +1622,9 @@ function startPreview(data) {
     title.querySelector('.recipient-name').textContent = person.name;
     title.id = 'preview-task';
     title.tabIndex = -1;
+    const shown = giverItems(state, person);
     const section = node('section', 'section-gap', node('h2', 'list-heading', 'Lista pomysłów'),
-      cards(person, false, 'Na liście nie ma jeszcze widocznych pomysłów. Możesz dać prezent według własnego pomysłu.'));
+      cards(person, false, shown, 'Na liście nie ma jeszcze widocznych pomysłów. Możesz dać prezent według własnego pomysłu.'));
     const choice = node('section', 'choice-panel section-gap');
     choice.id = 'choice';
     const change = (action, label, message, style) => button(label, event => {
@@ -1576,6 +1640,8 @@ function startPreview(data) {
     else choice.append(node('h2', '', 'Wiesz, co dasz'), node('p', '', 'Gotowe. Możesz zamknąć aplikację.'),
       node('div', 'mt-sm', change('unlock', 'Zmieniam zdanie, odblokuj listę', 'Lista odblokowana.', 'quiet')));
     return [title, recipientStatus.cloneNode(true), person.state === 'open' && node('p', 'lead', 'Lista to podpowiedzi. Możesz też dać coś spoza listy.'),
+      person.state === 'open' && shown.length > 0 && wishJumps([['choice', 'Przejdź do wyboru prezentu'],
+        maySuggest(person) && ['suggestions', 'Przejdź do proponowania pomysłu']]),
       person.state !== 'open' && choice, section, person.state === 'open' && choice, suggestions(person, false)];
   }
   function food() {
